@@ -127,11 +127,13 @@ def fit_symmetric_quadratic(loss_at_w_plus_eta_g, loss_at_w,
 def paper_learning_rate(b, a, current_eta):
     """Paper line 11: eta_GeN-DP = (G.m)_DP / (m^T H m)_DP = b / a.
 
-    No heuristic gate (trust region, noise gate, curvature floor) is applied. The only
-    case handled is one where b / a does not exist as a usable step size: a non-finite
-    ratio, or a non-positive one (the probe step must be a positive number, since the
-    next round probes at +/- eta). Then the previous eta is kept. All inputs are DP
-    outputs, so this is post-processing.
+    Returns the raw candidate b / a. The only case handled here is one where b / a does
+    not exist as a usable step size: a non-finite ratio, or a non-positive one (the probe
+    step must be a positive number). Then the previous eta is kept and ``False`` is
+    returned. All inputs are DP outputs, so this is post-processing.
+
+    FIX: the stabilisers (noise gate, trust region, floor) are applied by the caller
+    (HyFreeDPTrainer.step) because they need the public noise scale and trainer settings.
     """
     if a == 0 or not (math.isfinite(a) and math.isfinite(b)):
         return float(current_eta), False
@@ -171,19 +173,29 @@ class HyFreeDPTrainer:
     The optimizer's initial learning rates are interpreted as relative parameter-group
     scales. The global learning rate is eta, initialized to 1e-4. Supported optimizers
     are AdamW and SGD. loss_fn must return non-negative per-example losses [B].
+
+    FIX (eta collapse): the probe step is decoupled from eta (``probe_floor``), updates
+    whose first-order term is indistinguishable from the public DP noise are rejected
+    (``noise_gate``), and accepted updates are clamped to a trust region
+    (``max_ratio``) and a floor (``eta_floor``). All of this uses only DP outputs and
+    public quantities, so it is post-processing and costs no extra privacy.
     """
     def __init__(self, model: torch.nn.Module, optimizer: torch.optim.Optimizer,
                  loss_fn: Callable, *, batch_size: int, sample_size: int,
                  total_steps: int, target_epsilon: float, target_delta: float,
                  update_interval: int = 5, gamma: float = 1.01,
                  initial_eta: float = 1e-4, initial_loss_clip: float = 1.0,
-                 loss_clip_threshold_mode: str = "sum_previous", alphas=None):
+                 loss_clip_threshold_mode: str = "sum_previous", alphas=None,
+                 probe_floor: float = 1e-3, max_ratio: float = 2.0,      # FIX
+                 eta_floor: float = 1e-6, noise_gate: float = 2.0):      # FIX
         from fastDP import PrivacyEngine
 
         if not 0 < batch_size <= sample_size or total_steps <= 0:
             raise ValueError("Require 0 < batch_size <= sample_size and total_steps > 0.")
         if update_interval <= 0 or initial_eta <= 0 or initial_loss_clip <= 0:
             raise ValueError("Invalid update interval or initialization.")
+        if probe_floor <= 0 or max_ratio < 1 or eta_floor <= 0 or noise_gate < 0:  # FIX
+            raise ValueError("Invalid probe_floor, max_ratio, eta_floor or noise_gate.")
         if loss_clip_threshold_mode not in ("sum_previous", "center_previous"):
             raise ValueError("Unknown loss_clip_threshold_mode.")
         if not isinstance(optimizer, (torch.optim.AdamW, torch.optim.SGD)):
@@ -203,6 +215,8 @@ class HyFreeDPTrainer:
         self.target_delta, self.alphas = float(target_delta), alphas
         self.eta, self.loss_clip_threshold = float(initial_eta), float(initial_loss_clip)
         self.loss_clip_threshold_mode = loss_clip_threshold_mode
+        self.probe_floor, self.max_ratio = float(probe_floor), float(max_ratio)   # FIX
+        self.eta_floor, self.noise_gate = float(eta_floor), float(noise_gate)     # FIX
         self.steps = self.tuning_rounds = 0
 
         base_lr = float(optimizer.param_groups[0]["lr"])
@@ -328,7 +342,10 @@ class HyFreeDPTrainer:
                 p.grad = None
 
         direction = self._optimizer_direction()
-        probe_eta = self.eta
+        # FIX: probe step is decoupled from eta. Loss noise is independent of the probe
+        # size while the signal scales with it, so a probe that shrinks with eta makes the
+        # fit pure noise and eta collapses geometrically.
+        probe_eta = max(self.eta, self.probe_floor)
         diagnostics = {"step": self.steps + 1, "eta": self.eta, "lr_updated": False}
         tune = ((self.steps + 1) % self.update_interval == 0
                 and self.calibration.loss_sigma is not None)
@@ -348,10 +365,21 @@ class HyFreeDPTrainer:
             b, a = fit_symmetric_quadratic(
                 float(private_plus.item()), float(private_zero.item()),
                 float(private_minus.item()), probe_eta)
-            self.eta, updated = paper_learning_rate(b, a, self.eta)
+
+            # FIX: public std of b from the DP noise alone (uses the clip threshold used
+            # for THIS round's release, i.e. before it is overwritten below).
+            noise_std_b = (math.sqrt(2.0) * self.calibration.loss_sigma
+                           * self.loss_clip_threshold / self.batch_size / (2.0 * probe_eta))
+            candidate, ok = paper_learning_rate(b, a, self.eta)
+            updated = bool(ok and abs(b) > self.noise_gate * noise_std_b)
+            if updated:
+                lo = self.eta / self.max_ratio
+                hi = self.eta * self.max_ratio
+                self.eta = float(min(max(candidate, lo, self.eta_floor), hi))
             self.tuning_rounds += 1
             diagnostics.update({"lr_updated": updated, "quadratic_b": b, "quadratic_a": a,
-                                "private_loss_center": float(private_zero.item())})
+                                "private_loss_center": float(private_zero.item()),
+                                "noise_std_b": noise_std_b, "probe_eta": probe_eta})
             if self.loss_clip_threshold_mode == "sum_previous":
                 threshold = float(private_plus.item() + private_zero.item() + private_minus.item())
             else:
