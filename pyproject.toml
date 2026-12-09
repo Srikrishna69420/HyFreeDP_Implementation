@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hyfreedp"
+version = "0.1.0"
+description = "A PyTorch implementation of hyperparameter-free optimization with differential privacy"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { file = "LICENSE" }
+dependencies = [
+    "torch>=1.11",
+    "numpy>=1.21,<2",
+    "scipy",
+    "transformers>=4.20.1,<5",
+    "opacus>=1.0",
+    "ml-swissknife",
+    "opt_einsum",
+    "prv-accountant",
+    "pydantic>=1.10,<2",
+    "tqdm>=4.62.1",
+    "fastDP @ git+https://github.com/Srikrishna69420/fast_differential_privacy.git@ef53d8db2fe26d7345bdbe475cd810c32aa69968",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[tool.setuptools.packages.find]
+include = ["hyfreedp*"]
+exclude = ["tests*"]

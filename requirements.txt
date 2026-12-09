@@ -1,0 +1,2 @@
+# Install the HyFreeDP package, its pinned FastDP dependency, and test tooling..
+-e .[dev]
