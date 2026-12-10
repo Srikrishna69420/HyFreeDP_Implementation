@@ -1,7 +1,7 @@
 """HyFreeDP for PyTorch with a selectable learning-rate mode (``eta_mode``).
 
-  "paper"       (default) HyFreeDP Algorithm 1: privatized loss probes and GeN-DP eta updates.
-  "stabilised"  HyFreeDP plus optional numerical stabilisers (NOT in the paper).
+  "stabilised"  (default) HyFreeDP plus numerical safeguards (NOT in the paper).
+  "paper"       HyFreeDP Algorithm 1: unguarded privatized loss probes and GeN-DP eta updates.
   "fixed"       baseline only: disables GeN-DP and behaves like DP-AdamW with fixed eta.
 
 ``trainer.active_deviations`` lists whatever differs from the paper.
@@ -184,7 +184,7 @@ def poisson_collate(batch):
 class HyFreeDPTrainer:
     """Single-process HyFreeDP Algorithm 1 trainer using fastDP automatic normalization.
 
-    By default, ``eta_mode="paper"`` performs the three privatized loss queries every
+    By default, ``eta_mode="stabilised"`` performs the three privatized loss queries every
     ``update_interval`` steps and updates eta using the GeN-DP ratio b/a. ``fixed`` is
     only a DP-AdamW/DP-SGD baseline; ``stabilised`` adds explicitly non-paper heuristics.
 
@@ -199,7 +199,7 @@ class HyFreeDPTrainer:
                  initial_eta: float = 1e-4, initial_loss_clip: float = 1.0,
                  loss_clip_threshold_mode: str = "sum_previous", alphas=None,
                  # ---- everything below is NOT in the paper; all OFF by default ----
-                 reject_nonpositive_eta: bool = False,
+                 reject_nonpositive_eta: bool = True,
                  probe_floor: Optional[float] = None,
                  ema_beta: float = 0.0,
                  noise_gate: Optional[float] = None,
@@ -207,7 +207,7 @@ class HyFreeDPTrainer:
                  eta_floor: Optional[float] = None,
                  eta_ceil: Optional[float] = None,
                  loss_clip_floor: Optional[float] = None,
-                 eta_mode: str = "paper"):
+                 eta_mode: str = "stabilised"):
         from fastDP import PrivacyEngine
 
         if not 0 < batch_size <= sample_size or total_steps <= 0:
@@ -440,7 +440,7 @@ class HyFreeDPTrainer:
                 if self.eta_ceil is not None:
                     new_eta = min(new_eta, self.eta_ceil)
                 self.eta = float(new_eta)
-            if not math.isfinite(self.eta) or self.eta == 0.0:
+            if not math.isfinite(self.eta) or self.eta <= 0.0:
                 raise RuntimeError(f"eta is {self.eta!r} after tuning round "
                                    f"{self.tuning_rounds + 1}: the learning rate has collapsed.")
             self.tuning_rounds += 1
@@ -457,6 +457,9 @@ class HyFreeDPTrainer:
             # is silent on a non-positive noisy sum, so 1e-12 is the one unavoidable numerical guard.
             self.loss_clip_threshold = max(
                 threshold, 1e-12 if self.loss_clip_floor is None else self.loss_clip_floor)
+
+        if not math.isfinite(self.eta) or self.eta <= 0.0:
+            raise RuntimeError(f"Refusing optimizer update with non-positive/non-finite eta={self.eta!r}.")
 
         with torch.no_grad():
             for p, vector in direction.items():
