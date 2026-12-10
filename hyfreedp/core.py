@@ -1,8 +1,4 @@
-"""HyFreeDP for PyTorch. DEFAULTS REPRODUCE ALGORITHM 1 OF LIU & BU (ICLR 2025) EXACTLY.
-
-Every heuristic that is not in the paper is an opt-in argument of ``HyFreeDPTrainer`` and is
-OFF by default. ``trainer.active_deviations`` lists whatever differs from the paper.
-"""
+"""Paper-faithful HyFreeDP implementation for PyTorch."""
 
 from __future__ import annotations
 
@@ -119,22 +115,16 @@ def privatize_per_sample_losses(losses, clip_threshold, noise_multiplier, genera
 
 
 def fit_symmetric_quadratic(loss_at_w_plus_eta_g, loss_at_w,
-                            loss_at_w_minus_eta_g, probe_eta, allow_negative_probe=False):
-    """Fit L(w-sG)=L(w)-b*s+(a/2)*s^2 from the paper's three points.
-
-    With ``allow_negative_probe`` a negative probe step is accepted: the formulas stay
-    correct (the two probe points simply swap roles), which the paper's unguarded
-    eta = b / a needs if eta ever becomes negative.
-    """
-    if probe_eta == 0 or (probe_eta < 0 and not allow_negative_probe):
-        raise ValueError("probe_eta must be positive." if not allow_negative_probe
-                         else "probe_eta must be non-zero.")
+                            loss_at_w_minus_eta_g, probe_eta):
+    """Fit L(w-sG)=L(w)-b*s+(a/2)*s^2 from the paper's three points."""
+    if probe_eta <= 0:
+        raise ValueError("probe_eta must be positive.")
     b = (loss_at_w_plus_eta_g - loss_at_w_minus_eta_g) / (2 * probe_eta)
     a = (loss_at_w_plus_eta_g - 2 * loss_at_w + loss_at_w_minus_eta_g) / (probe_eta ** 2)
     return float(b), float(a)
 
 
-def paper_learning_rate(b, a, current_eta, reject_nonpositive=True):
+def paper_learning_rate(b, a, current_eta):
     """Paper line 11: eta_GeN-DP = (G.m)_DP / (m^T H m)_DP = b / a.
 
     No heuristic gate (trust region, noise gate, curvature floor) is applied. The only
@@ -142,14 +132,11 @@ def paper_learning_rate(b, a, current_eta, reject_nonpositive=True):
     ratio, or a non-positive one (the probe step must be a positive number, since the
     next round probes at +/- eta). Then the previous eta is kept. All inputs are DP
     outputs, so this is post-processing.
-
-    ``reject_nonpositive=False`` removes the non-positive check and returns b / a exactly as in
-    the paper (only a == 0 or non-finite values, where the ratio does not exist, are skipped).
     """
     if a == 0 or not (math.isfinite(a) and math.isfinite(b)):
         return float(current_eta), False
     candidate = b / a
-    if not math.isfinite(candidate) or (reject_nonpositive and candidate <= 0):
+    if not math.isfinite(candidate) or candidate <= 0:
         return float(current_eta), False
     return float(candidate), True
 
@@ -190,16 +177,7 @@ class HyFreeDPTrainer:
                  total_steps: int, target_epsilon: float, target_delta: float,
                  update_interval: int = 5, gamma: float = 1.01,
                  initial_eta: float = 1e-4, initial_loss_clip: float = 1.0,
-                 loss_clip_threshold_mode: str = "sum_previous", alphas=None,
-                 # ---- everything below is NOT in the paper; all OFF by default ----
-                 reject_nonpositive_eta: bool = False,
-                 probe_floor: Optional[float] = None,
-                 ema_beta: float = 0.0,
-                 noise_gate: Optional[float] = None,
-                 max_ratio: Optional[float] = None,
-                 eta_floor: Optional[float] = None,
-                 eta_ceil: Optional[float] = None,
-                 loss_clip_floor: Optional[float] = None):
+                 loss_clip_threshold_mode: str = "sum_previous", alphas=None):
         from fastDP import PrivacyEngine
 
         if not 0 < batch_size <= sample_size or total_steps <= 0:
@@ -208,19 +186,6 @@ class HyFreeDPTrainer:
             raise ValueError("Invalid update interval or initialization.")
         if loss_clip_threshold_mode not in ("sum_previous", "center_previous"):
             raise ValueError("Unknown loss_clip_threshold_mode.")
-        if not 0 <= ema_beta < 1:
-            raise ValueError("ema_beta must be in [0, 1).")
-        for name, val in (("probe_floor", probe_floor), ("noise_gate", noise_gate),
-                          ("eta_floor", eta_floor), ("eta_ceil", eta_ceil),
-                          ("loss_clip_floor", loss_clip_floor)):
-            if val is not None and val < 0:
-                raise ValueError(f"{name} must be non-negative.")
-        if max_ratio is not None and max_ratio < 1:
-            raise ValueError("max_ratio must be >= 1.")
-        if (max_ratio is not None or eta_floor is not None or eta_ceil is not None) \
-                and not reject_nonpositive_eta:
-            raise ValueError("max_ratio / eta_floor / eta_ceil assume a positive eta; "
-                             "set reject_nonpositive_eta=True to use them.")
         if not isinstance(optimizer, (torch.optim.AdamW, torch.optim.SGD)):
             raise TypeError("Only torch.optim.AdamW and torch.optim.SGD are currently supported.")
         for group in optimizer.param_groups:
@@ -239,13 +204,6 @@ class HyFreeDPTrainer:
         self.eta, self.loss_clip_threshold = float(initial_eta), float(initial_loss_clip)
         self.loss_clip_threshold_mode = loss_clip_threshold_mode
         self.steps = self.tuning_rounds = 0
-        self.reject_nonpositive_eta = bool(reject_nonpositive_eta)
-        self.probe_floor, self.ema_beta = probe_floor, float(ema_beta)
-        self.noise_gate, self.max_ratio = noise_gate, max_ratio
-        self.eta_floor, self.eta_ceil = eta_floor, eta_ceil
-        self.loss_clip_floor = loss_clip_floor
-        # weighted sums for the (optional) EMA; with ema_beta = 0 they equal the current round
-        self._sw = self._sb = self._sa = self._sv = 0.0
 
         base_lr = float(optimizer.param_groups[0]["lr"])
         self.lr_scales = [float(g["lr"]) / base_lr for g in optimizer.param_groups]
@@ -370,7 +328,7 @@ class HyFreeDPTrainer:
                 p.grad = None
 
         direction = self._optimizer_direction()
-        probe_eta = self.eta if self.probe_floor is None else max(self.eta, self.probe_floor)
+        probe_eta = self.eta
         diagnostics = {"step": self.steps + 1, "eta": self.eta, "lr_updated": False}
         tune = ((self.steps + 1) % self.update_interval == 0
                 and self.calibration.loss_sigma is not None)
@@ -389,51 +347,16 @@ class HyFreeDPTrainer:
                 normalizer=self.batch_size)
             b, a = fit_symmetric_quadratic(
                 float(private_plus.item()), float(private_zero.item()),
-                float(private_minus.item()), probe_eta,
-                allow_negative_probe=not self.reject_nonpositive_eta)
-            # Public std of b from the DP noise alone (R_l here is last round's release).
-            noise_std_b = (math.sqrt(2.0) * self.calibration.loss_sigma
-                           * self.loss_clip_threshold / self.batch_size
-                           / (2.0 * abs(probe_eta)))
-            beta = self.ema_beta  # beta = 0  ->  b_bar = b, a_bar = a (paper)
-            self._sw = beta * self._sw + 1.0
-            self._sb = beta * self._sb + b
-            self._sa = beta * self._sa + a
-            self._sv = beta * beta * self._sv + noise_std_b ** 2
-            b_bar, a_bar = self._sb / self._sw, self._sa / self._sw
-            std_b_bar = math.sqrt(self._sv) / self._sw
-            # Paper line 11: eta = b / a.
-            candidate, updated = paper_learning_rate(
-                b_bar, a_bar, self.eta, reject_nonpositive=self.reject_nonpositive_eta)
-            if updated and self.noise_gate is not None:
-                updated = abs(b_bar) > self.noise_gate * std_b_bar
-            if updated:
-                new_eta = candidate
-                if self.max_ratio is not None:
-                    new_eta = min(max(new_eta, self.eta / self.max_ratio),
-                                  self.eta * self.max_ratio)
-                if self.eta_floor is not None:
-                    new_eta = max(new_eta, self.eta_floor)
-                if self.eta_ceil is not None:
-                    new_eta = min(new_eta, self.eta_ceil)
-                self.eta = float(new_eta)
-            if not math.isfinite(self.eta) or self.eta == 0.0:
-                raise RuntimeError(f"eta is {self.eta!r} after tuning round "
-                                   f"{self.tuning_rounds + 1}: the learning rate has collapsed.")
+                float(private_minus.item()), probe_eta)
+            self.eta, updated = paper_learning_rate(b, a, self.eta)
             self.tuning_rounds += 1
             diagnostics.update({"lr_updated": updated, "quadratic_b": b, "quadratic_a": a,
-                                "eta_candidate": candidate, "probe_eta": probe_eta,
-                                "noise_std_b": noise_std_b, "b_bar": b_bar, "a_bar": a_bar,
-                                "std_b_bar": std_b_bar,
                                 "private_loss_center": float(private_zero.item())})
             if self.loss_clip_threshold_mode == "sum_previous":
                 threshold = float(private_plus.item() + private_zero.item() + private_minus.item())
             else:
                 threshold = float(private_zero.item())
-            # R_l must be strictly positive to be a clipping threshold / noise scale. The paper
-            # is silent on a non-positive noisy sum, so 1e-12 is the one unavoidable numerical guard.
-            self.loss_clip_threshold = max(
-                threshold, 1e-12 if self.loss_clip_floor is None else self.loss_clip_floor)
+            self.loss_clip_threshold = max(threshold, 1e-12)
 
         with torch.no_grad():
             for p, vector in direction.items():
@@ -443,31 +366,6 @@ class HyFreeDPTrainer:
         self.privacy_engine.steps += 1
         diagnostics.update({"eta": self.eta, "loss_clip_threshold": self.loss_clip_threshold})
         return diagnostics
-
-    @property
-    def active_deviations(self):
-        """Everything that differs from Algorithm 1 of the paper (empty list = exact)."""
-        d = []
-        if self.reject_nonpositive_eta:
-            d.append("keep previous eta when b/a <= 0 (paper: eta = b/a unguarded)")
-        if self.probe_floor is not None:
-            d.append(f"probe step floored at {self.probe_floor} (paper: probe at +/- eta)")
-        if self.ema_beta > 0:
-            d.append(f"EMA of b and a, beta={self.ema_beta} (paper: single-round fit)")
-        if self.noise_gate is not None:
-            d.append(f"noise gate {self.noise_gate} (paper: none)")
-        if self.max_ratio is not None:
-            d.append(f"trust region x{self.max_ratio} (paper: none)")
-        if self.eta_floor is not None:
-            d.append(f"eta floor {self.eta_floor} (paper: none)")
-        if self.eta_ceil is not None:
-            d.append(f"eta ceiling {self.eta_ceil} (paper: none)")
-        if self.loss_clip_floor is not None:
-            d.append(f"R_l floor {self.loss_clip_floor} (paper: none)")
-        if self.loss_clip_threshold_mode == "center_previous":
-            d.append("R_l = previous center loss (Algorithm 1 line 8 literally; the paper's "
-                     "text says it uses the sum in practice)")
-        return d
 
     def get_privacy_spent(self):
         if self.steps == 0:
