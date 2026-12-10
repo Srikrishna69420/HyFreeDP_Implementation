@@ -1,10 +1,8 @@
 """HyFreeDP for PyTorch with a selectable learning-rate mode (``eta_mode``).
 
-  "fixed"       (default) no eta tuning: no loss queries, eta stays at ``initial_eta``.
-                Plain DP-AdamW, the robust choice at small batch / small epsilon.
-  "stabilised"  Algorithm 1 plus stabilisers (EMA of b,a, noise gate, trust region, bounds,
-                probe floor, R_l floor). NOT in the paper; untested at scale.
-  "paper"       Algorithm 1 exactly as published (collapses at B=64, eps=1: eta -> 0).
+  "paper"       (default) HyFreeDP Algorithm 1: privatized loss probes and GeN-DP eta updates.
+  "stabilised"  HyFreeDP plus optional numerical stabilisers (NOT in the paper).
+  "fixed"       baseline only: disables GeN-DP and behaves like DP-AdamW with fixed eta.
 
 ``trainer.active_deviations`` lists whatever differs from the paper.
 """
@@ -184,11 +182,15 @@ def poisson_collate(batch):
 
 
 class HyFreeDPTrainer:
-    """Single-process Algorithm 1 trainer using fastDP per-sample gradient normalization.
+    """Single-process HyFreeDP Algorithm 1 trainer using fastDP automatic normalization.
 
-    The optimizer's initial learning rates are interpreted as relative parameter-group
-    scales. The global learning rate is eta, initialized to 1e-4. Supported optimizers
-    are AdamW and SGD. loss_fn must return non-negative per-example losses [B].
+    By default, ``eta_mode="paper"`` performs the three privatized loss queries every
+    ``update_interval`` steps and updates eta using the GeN-DP ratio b/a. ``fixed`` is
+    only a DP-AdamW/DP-SGD baseline; ``stabilised`` adds explicitly non-paper heuristics.
+
+    Optimizer learning rates are interpreted as relative parameter-group scales; the
+    global, data-adaptive learning rate is ``eta`` (initially 1e-4). ``loss_fn`` must
+    return one non-negative loss per example, shape [B].
     """
     def __init__(self, model: torch.nn.Module, optimizer: torch.optim.Optimizer,
                  loss_fn: Callable, *, batch_size: int, sample_size: int,
@@ -205,7 +207,7 @@ class HyFreeDPTrainer:
                  eta_floor: Optional[float] = None,
                  eta_ceil: Optional[float] = None,
                  loss_clip_floor: Optional[float] = None,
-                 eta_mode: str = "fixed"):
+                 eta_mode: str = "paper"):
         from fastDP import PrivacyEngine
 
         if not 0 < batch_size <= sample_size or total_steps <= 0:
@@ -215,7 +217,7 @@ class HyFreeDPTrainer:
         if loss_clip_threshold_mode not in ("sum_previous", "center_previous"):
             raise ValueError("Unknown loss_clip_threshold_mode.")
         if eta_mode not in ("fixed", "stabilised", "paper"):
-            raise ValueError("eta_mode must be 'fixed', 'stabilised' or 'paper'.")
+            raise ValueError("eta_mode must be 'paper', 'stabilised' or 'fixed'.")
         if eta_mode == "fixed":
             # No tuning round ever fires => 0 loss queries, whole budget goes to gradients.
             update_interval = int(total_steps) + 1
