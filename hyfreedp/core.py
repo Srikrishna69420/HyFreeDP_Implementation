@@ -213,6 +213,7 @@ class HyFreeDPTrainer:
         )
         self.privacy_engine = PrivacyEngine(
             model, batch_size=batch_size, sample_size=sample_size, num_steps=total_steps,
+            target_epsilon=target_epsilon, target_delta=target_delta,
             noise_multiplier=self.calibration.gradient_sigma, max_grad_norm=1.0,
             clipping_fn="automatic", clipping_mode="MixOpt", clipping_style="all-layer",
             loss_reduction="mean", numerical_stability_constant=1e-12, num_GPUs=1
