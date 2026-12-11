@@ -1,6 +1,6 @@
 # HyFreeDP implementation notes
 
-This package implements the ICLR 2025 paper “Towards Hyperparameter-Free Optimization with Differential Privacy” (Liu and Bu), Algorithm 1 and Appendix C.
+This is a research implementation of the algorithmic components in the ICLR 2025 paper “Towards Hyperparameter-Free Optimization with Differential Privacy” (Liu and Bu), especially Algorithm 1 and the privacy composition described in Appendix C. The implementation-specific choices and departures below are not claims made by the paper.
 
 ## Implemented
 
