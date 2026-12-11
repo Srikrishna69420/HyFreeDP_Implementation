@@ -19,14 +19,7 @@ requirements.txt
 
 ## Installation
 
-FastDP is currently hosted in fast_differential_privacy, so you must have access to it and configure Git authentication first. With GitHub CLI:
-
-```bash
-gh auth login
-gh auth setup-git
-```
-
-Then install HyFreeDP and its pinned FastDP dependency:
+FastDP is hosted in the public `fast_differential_privacy` repository and is pinned to a specific commit in `pyproject.toml`. Installing from the public repository does not require GitHub authentication. Then install HyFreeDP and its pinned FastDP dependency:
 
 ```bash
 git clone https://github.com/Srikrishna69420/HyFreeDP_Implementation.git
