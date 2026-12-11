@@ -73,11 +73,11 @@ def calibrate_noise(target_epsilon, target_delta, sample_rate, gradient_steps,
     if (not math.isfinite(target_epsilon) or target_epsilon <= 0
             or not math.isfinite(target_delta) or not 0 < target_delta < 1
             or not math.isfinite(sample_rate) or not 0 < sample_rate <= 1
-            or gradient_steps <= 0 or update_interval <= 0
-            or not math.isfinite(gamma) or gamma <= 1
+            or gradient_steps <= 0 or (update_interval is not None and update_interval <= 0)
+            or not math.isfinite(gamma) or gamma < 1 or (gamma == 1 and update_interval is not None)
             or not math.isfinite(tolerance) or tolerance <= 0):
         raise ValueError("Invalid privacy calibration arguments.")
-    loss_rounds = gradient_steps // update_interval
+    loss_rounds = 0 if update_interval is None else gradient_steps // update_interval
     loss_queries = 3 * loss_rounds
     manager = RDPManager(alphas=alphas)
     sigma = manager.compute_sigma(
@@ -89,11 +89,11 @@ def calibrate_noise(target_epsilon, target_delta, sample_rate, gradient_steps,
                                 gradient_steps, 0, alphas)
     # With shared-sample (joint) accounting the loss releases can only ADD privacy cost,
     # so gamma must leave headroom: the loss budget is target_epsilon - eps_g.
-    if eps_g >= target_epsilon:
-        raise RuntimeError("Gradient mechanism alone exhausts the privacy budget.")
     if loss_queries == 0:
         return NoiseCalibration(sigma, sigma_g, None, target_epsilon, eps_g,
                                 gradient_steps, 0)
+    if eps_g >= target_epsilon:
+        raise RuntimeError("Gradient mechanism alone exhausts the privacy budget.")
 
     def eps_at(sigma_l):
         return composed_epsilon(sigma_g, sigma_l, sample_rate, target_delta,
@@ -167,24 +167,28 @@ def paper_learning_rate(b, a, current_eta):
     return float(candidate), True
 
 
-def gated_learning_rate(b, a, current_eta, sd_b, sd_a, snr_gate=3.0, max_ratio=2.0):
-    """Paper's eta=b/a, accepted only when b and a clear the KNOWN loss-noise level.
+def gated_learning_rate(b, a, current_eta, sd_b, sd_a, snr_gate=3.0, max_ratio=2.0,
+                        eta_min=0.0, eta_max=math.inf):
+    """Paper's eta=b/a plus OPTIONAL safeguards (all privacy-neutral post-processing).
 
-    DEVIATION FROM THE PAPER (privacy-neutral post-processing): sd_b and sd_a are
-    deterministic functions of public quantities (sigma_l, R_l, B, probe radius).
-    When b or a is within `snr_gate` standard deviations of zero the fit is noise, and
-    b/a is then a heavy-tailed multiplicative random walk with E[log ratio] ~ -1.24,
-    which drives eta to zero. Rejected updates keep the current eta. Accepted updates
-    are clamped to [current/max_ratio, current*max_ratio]. snr_gate=None disables both.
+    DEVIATIONS FROM THE PAPER, each independently switchable:
+      * snr_gate: accept only if b and a exceed snr_gate x their KNOWN noise SD
+        (sd_b, sd_a depend only on sigma_l, R_l, B, probe radius). None disables.
+      * max_ratio: accepted eta stays within [current/max_ratio, current*max_ratio].
+        math.inf disables.
+      * eta_min / eta_max: hard bounds on eta.
+    Rejected updates keep the current eta. With every safeguard off this is the paper rule.
     """
-    if snr_gate is None:
-        return paper_learning_rate(b, a, current_eta)
-    if not (math.isfinite(a) and math.isfinite(b)) or b <= snr_gate * sd_b or a <= snr_gate * sd_a:
+    if not (math.isfinite(a) and math.isfinite(b)):
+        return float(current_eta), False
+    if snr_gate is not None and (b <= snr_gate * sd_b or a <= snr_gate * sd_a):
         return float(current_eta), False
     eta, ok = paper_learning_rate(b, a, current_eta)
     if not ok:
         return float(current_eta), False
-    eta = min(max(eta, current_eta / max_ratio), current_eta * max_ratio)
+    if math.isfinite(max_ratio):
+        eta = min(max(eta, current_eta / max_ratio), current_eta * max_ratio)
+    eta = min(max(eta, eta_min), eta_max)
     return float(eta), True
 
 
@@ -230,12 +234,15 @@ class HyFreeDPTrainer:
                  update_interval: int = 5, gamma: float = 1.01,
                  initial_eta: float = 1e-4, initial_loss_clip: float = 1.0,
                  alphas=None, snr_gate: Optional[float] = 3.0, max_eta_ratio: float = 2.0,
-                 probe_scale: float = 1.0):
+                 probe_scale: float = 1.0,
+                 eta_min: float = 0.0, eta_max: float = math.inf,
+                 tune_eta: bool = True, eta_end: Optional[float] = None,
+                 warmup_steps: int = 0, micro_batch_size: Optional[int] = None):
         from fastDP import PrivacyEngine
 
         if not 0 < batch_size <= sample_size or total_steps <= 0:
             raise ValueError("Require 0 < batch_size <= sample_size and total_steps > 0.")
-        if update_interval <= 0 or initial_eta <= 0 or initial_loss_clip <= 0:
+        if update_interval is not None and update_interval <= 0 or initial_eta <= 0 or initial_loss_clip <= 0:
             raise ValueError("Invalid update interval or initialization.")
         if not isinstance(optimizer, (torch.optim.AdamW, torch.optim.SGD)):
             raise TypeError("Only torch.optim.AdamW and torch.optim.SGD are currently supported.")
@@ -247,15 +254,34 @@ class HyFreeDPTrainer:
         if bn:
             raise ValueError("BatchNorm is incompatible with this per-example DP path: " + ", ".join(bn))
 
+        if micro_batch_size is not None and micro_batch_size <= 0:
+            raise ValueError("micro_batch_size must be positive or None.")
+        # Memory-only knob: the logical Poisson batch is processed in chunks. Clipped
+        # per-sample gradients are SUMMED across chunks and the Gaussian noise is added
+        # exactly once (fastDP's _create_or_extend_private_grad), so the mechanism and
+        # the privacy accounting are identical to one big batch.
+        self.micro_batch_size = None if micro_batch_size is None else int(micro_batch_size)
         self.model, self.optimizer, self.loss_fn = model, optimizer, loss_fn
         self.batch_size, self.sample_size = int(batch_size), int(sample_size)
-        self.total_steps, self.update_interval = int(total_steps), int(update_interval)
+        self.total_steps, self.update_interval = int(total_steps), (None if not tune_eta or update_interval is None else int(update_interval))
         self.sample_rate = float(batch_size) / float(sample_size)
         self.target_delta, self.alphas = float(target_delta), alphas
         if probe_scale <= 0 or max_eta_ratio <= 1:
             raise ValueError("probe_scale must be > 0 and max_eta_ratio > 1.")
+        if not 0 <= eta_min <= initial_eta <= eta_max:
+            raise ValueError("Need eta_min <= initial_eta <= eta_max.")
+        self.eta_min, self.eta_max = float(eta_min), float(eta_max)
         self.snr_gate, self.max_eta_ratio, self.probe_scale = snr_gate, float(max_eta_ratio), float(probe_scale)
         self.eta, self.loss_clip_threshold = float(initial_eta), float(initial_loss_clip)
+        # tune_eta=False: NO loss queries (no loss budget spent, sigma_g = plain-DP sigma).
+        # eta_end: data-independent cosine decay of the applied lr from eta to eta_end.
+        if eta_end is not None and not 0 <= eta_end <= initial_eta:
+            raise ValueError("Need 0 <= eta_end <= initial_eta.")
+        self.tune_eta = bool(tune_eta)
+        self.end_ratio = None if eta_end is None else float(eta_end) / float(initial_eta)
+        self.warmup_steps = int(warmup_steps)
+        if not self.tune_eta:
+            update_interval, gamma = None, 1.0
         # The paper's conservative autoregressive choice: sum the three privatized
         # losses from the previous tuning round for the next round's clipping threshold.
         self.steps = self.tuning_rounds = 0
@@ -264,7 +290,7 @@ class HyFreeDPTrainer:
         self.lr_scales = [float(g["lr"]) / base_lr for g in optimizer.param_groups]
         self.calibration = calibrate_noise(
             target_epsilon, target_delta, self.sample_rate, total_steps,
-            update_interval, gamma, alphas
+            self.update_interval, 1.0 if not tune_eta else gamma, alphas
         )
         self.privacy_engine = PrivacyEngine(
             model, batch_size=batch_size, sample_size=sample_size, num_steps=total_steps,
@@ -321,19 +347,41 @@ class HyFreeDPTrainer:
                 group["lr"] = lr
         return direction
 
+    def _chunks(self, n):
+        m = self.micro_batch_size or n
+        return [(lo, min(lo + m, n)) for lo in range(0, n, m)]
+
+    def _to_device(self, x, lo, hi):
+        device = next(self.model.parameters()).device
+        return x[lo:hi].to(device, non_blocking=True)
+
     def _evaluate_losses(self, inputs, targets, direction, signed_eta):
         saved = {p: p.detach().clone() for p in direction}
         try:
             with torch.no_grad():
                 for p, vector in direction.items():
                     p.add_(vector, alpha=float(signed_eta))
-                return self._validate_losses(
-                    self.loss_fn(self.model(inputs), targets), int(inputs.shape[0])
-                ).detach()
+                out = []
+                for lo, hi in self._chunks(int(inputs.shape[0])):
+                    x, y = self._to_device(inputs, lo, hi), self._to_device(targets, lo, hi)
+                    out.append(self._validate_losses(
+                        self.loss_fn(self.model(x), y), hi - lo).detach())
+                return torch.cat(out)
         finally:
             with torch.no_grad():
                 for p, value in saved.items():
                     p.copy_(value)
+
+    def lr_multiplier(self, step=None):
+        """Data-independent schedule factor in (0, 1]: linear warmup then cosine decay."""
+        t = self.steps if step is None else step
+        f = 1.0
+        if self.end_ratio is not None:
+            c = 0.5 * (1.0 + math.cos(math.pi * min(t, self.total_steps) / self.total_steps))
+            f = self.end_ratio + (1.0 - self.end_ratio) * c
+        if self.warmup_steps > 0:
+            f *= min(1.0, (t + 1) / self.warmup_steps)
+        return f
 
     def skip_empty_batch(self):
         if self.steps >= self.total_steps:
@@ -350,8 +398,15 @@ class HyFreeDPTrainer:
         if bsz == 0:
             return self.skip_empty_batch()
         self.optimizer.zero_grad(set_to_none=True)
-        losses = self._validate_losses(self.loss_fn(self.model(inputs), targets), bsz)
-        losses.mean().backward()
+        center = []
+        for lo, hi in self._chunks(bsz):
+            x, y = self._to_device(inputs, lo, hi), self._to_device(targets, lo, hi)
+            chunk_losses = self._validate_losses(self.loss_fn(self.model(x), y), hi - lo)
+            # fastDP rescales by the chunk size, so hooks recover exact per-sample grads;
+            # clipped grads accumulate in param.private_grad, noise added once on creation.
+            chunk_losses.mean().backward()
+            center.append(chunk_losses.detach())
+        losses = torch.cat(center)
         self.privacy_engine._create_noisy_clipped_gradient()
 
         # Never allow ordinary gradients from parameters fastDP did not privatize.
@@ -362,8 +417,9 @@ class HyFreeDPTrainer:
 
         direction = self._optimizer_direction()
         probe_eta = self.eta * self.probe_scale  # probe radius s; fit is in step s, eta*=b/a
-        diagnostics = {"step": self.steps + 1, "eta": self.eta, "lr_updated": False}
-        tune = ((self.steps + 1) % self.update_interval == 0
+        diagnostics = {"step": self.steps + 1, "eta": self.eta, "lr_updated": False,
+                       "realized_batch": bsz}
+        tune = (self.tune_eta and (self.steps + 1) % self.update_interval == 0
                 and self.calibration.loss_sigma is not None)
         if tune:
             # +eta direction is ascent; -eta direction is the descent point in Eq. (6).
@@ -387,7 +443,8 @@ class HyFreeDPTrainer:
             sd_a = math.sqrt(6.0) * s_loss / probe_eta ** 2
             used_eta = self.eta
             self.eta, updated = gated_learning_rate(
-                b, a, self.eta, sd_b, sd_a, self.snr_gate, self.max_eta_ratio)
+                b, a, self.eta, sd_b, sd_a, self.snr_gate, self.max_eta_ratio,
+                self.eta_min, self.eta_max)
             self.tuning_rounds += 1
             diagnostics.update({"lr_updated": updated, "quadratic_b": b, "quadratic_a": a,
                                 "probe_eta": probe_eta, "eta_before": used_eta,
@@ -397,13 +454,14 @@ class HyFreeDPTrainer:
             # A positive floor is a post-processing safeguard for a negative noisy sum.
             self.loss_clip_threshold = max(threshold, 1e-12)
 
+        lr_applied = self.eta * self.lr_multiplier()
         with torch.no_grad():
             for p, vector in direction.items():
-                p.add_(vector, alpha=-self.eta)
+                p.add_(vector, alpha=-lr_applied)
         self.privacy_engine.unlock()
         self.steps += 1
         self.privacy_engine.steps += 1
-        diagnostics.update({"eta": self.eta, "loss_clip_threshold": self.loss_clip_threshold})
+        diagnostics.update({"eta": self.eta, "lr_applied": lr_applied, "loss_clip_threshold": self.loss_clip_threshold})
         return diagnostics
 
     def get_privacy_spent(self):
