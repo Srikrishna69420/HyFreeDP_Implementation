@@ -1,4 +1,4 @@
-"""Paper-faithful HyFreeDP implementation for PyTorch."""
+"""Research implementation of HyFreeDP Algorithm 1 for PyTorch."""
 
 from __future__ import annotations
 
