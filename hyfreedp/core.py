@@ -90,7 +90,7 @@ def calibrate_noise(target_epsilon, target_delta, sample_rate, gradient_steps,
 
 
 def privatize_per_sample_losses(losses, clip_threshold, noise_multiplier, generator=None,
-                                normalizer=None):
+                                *, normalizer):
     """Privatize the clipped loss sum using the EXPECTED Poisson batch size.
 
     Implements Eq. (7): [sum_i min(L_i, R_l) + sigma_l R_l Z] / B,
@@ -103,7 +103,7 @@ def privatize_per_sample_losses(losses, clip_threshold, noise_multiplier, genera
     losses = losses.detach().to(dtype=torch.float64)
     if not torch.all(torch.isfinite(losses)) or torch.any(losses < 0):
         raise ValueError("Per-sample losses must be finite and non-negative.")
-    denominator = int(losses.numel() if normalizer is None else normalizer)
+    denominator = int(normalizer)
     if denominator <= 0:
         raise ValueError("normalizer must be a positive expected batch size.")
     clipped_sum = torch.clamp(losses, max=float(clip_threshold)).sum()
