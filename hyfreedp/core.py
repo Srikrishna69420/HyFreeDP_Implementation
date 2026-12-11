@@ -178,15 +178,13 @@ class HyFreeDPTrainer:
                  total_steps: int, target_epsilon: float, target_delta: float,
                  update_interval: int = 5, gamma: float = 1.01,
                  initial_eta: float = 1e-4, initial_loss_clip: float = 1.0,
-                 loss_clip_threshold_mode: str = "sum_previous", alphas=None):
+                 alphas=None):
         from fastDP import PrivacyEngine
 
         if not 0 < batch_size <= sample_size or total_steps <= 0:
             raise ValueError("Require 0 < batch_size <= sample_size and total_steps > 0.")
         if update_interval <= 0 or initial_eta <= 0 or initial_loss_clip <= 0:
             raise ValueError("Invalid update interval or initialization.")
-        if loss_clip_threshold_mode not in ("sum_previous", "center_previous"):
-            raise ValueError("Unknown loss_clip_threshold_mode.")
         if not isinstance(optimizer, (torch.optim.AdamW, torch.optim.SGD)):
             raise TypeError("Only torch.optim.AdamW and torch.optim.SGD are currently supported.")
         for group in optimizer.param_groups:
@@ -203,7 +201,8 @@ class HyFreeDPTrainer:
         self.sample_rate = float(batch_size) / float(sample_size)
         self.target_delta, self.alphas = float(target_delta), alphas
         self.eta, self.loss_clip_threshold = float(initial_eta), float(initial_loss_clip)
-        self.loss_clip_threshold_mode = loss_clip_threshold_mode
+        # The paper's conservative autoregressive choice: sum the three privatized
+        # losses from the previous tuning round for the next round's clipping threshold.
         self.steps = self.tuning_rounds = 0
 
         base_lr = float(optimizer.param_groups[0]["lr"])
@@ -330,10 +329,8 @@ class HyFreeDPTrainer:
             self.tuning_rounds += 1
             diagnostics.update({"lr_updated": updated, "quadratic_b": b, "quadratic_a": a,
                                 "private_loss_center": float(private_zero.item())})
-            if self.loss_clip_threshold_mode == "sum_previous":
-                threshold = float(private_plus.item() + private_zero.item() + private_minus.item())
-            else:
-                threshold = float(private_zero.item())
+            threshold = float(private_plus.item() + private_zero.item() + private_minus.item())
+            # A positive floor is a post-processing safeguard for a negative noisy sum.
             self.loss_clip_threshold = max(threshold, 1e-12)
 
         with torch.no_grad():
