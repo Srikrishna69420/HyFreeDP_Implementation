@@ -167,6 +167,27 @@ def paper_learning_rate(b, a, current_eta):
     return float(candidate), True
 
 
+def gated_learning_rate(b, a, current_eta, sd_b, sd_a, snr_gate=3.0, max_ratio=2.0):
+    """Paper's eta=b/a, accepted only when b and a clear the KNOWN loss-noise level.
+
+    DEVIATION FROM THE PAPER (privacy-neutral post-processing): sd_b and sd_a are
+    deterministic functions of public quantities (sigma_l, R_l, B, probe radius).
+    When b or a is within `snr_gate` standard deviations of zero the fit is noise, and
+    b/a is then a heavy-tailed multiplicative random walk with E[log ratio] ~ -1.24,
+    which drives eta to zero. Rejected updates keep the current eta. Accepted updates
+    are clamped to [current/max_ratio, current*max_ratio]. snr_gate=None disables both.
+    """
+    if snr_gate is None:
+        return paper_learning_rate(b, a, current_eta)
+    if not (math.isfinite(a) and math.isfinite(b)) or b <= snr_gate * sd_b or a <= snr_gate * sd_a:
+        return float(current_eta), False
+    eta, ok = paper_learning_rate(b, a, current_eta)
+    if not ok:
+        return float(current_eta), False
+    eta = min(max(eta, current_eta / max_ratio), current_eta * max_ratio)
+    return float(eta), True
+
+
 def safe_learning_rate(b, a, current_eta):
     """Backward-compatible alias for paper_learning_rate."""
     return paper_learning_rate(b, a, current_eta)
@@ -208,7 +229,8 @@ class HyFreeDPTrainer:
                  total_steps: int, target_epsilon: float, target_delta: float,
                  update_interval: int = 5, gamma: float = 1.01,
                  initial_eta: float = 1e-4, initial_loss_clip: float = 1.0,
-                 alphas=None):
+                 alphas=None, snr_gate: Optional[float] = 3.0, max_eta_ratio: float = 2.0,
+                 probe_scale: float = 1.0):
         from fastDP import PrivacyEngine
 
         if not 0 < batch_size <= sample_size or total_steps <= 0:
@@ -230,6 +252,9 @@ class HyFreeDPTrainer:
         self.total_steps, self.update_interval = int(total_steps), int(update_interval)
         self.sample_rate = float(batch_size) / float(sample_size)
         self.target_delta, self.alphas = float(target_delta), alphas
+        if probe_scale <= 0 or max_eta_ratio <= 1:
+            raise ValueError("probe_scale must be > 0 and max_eta_ratio > 1.")
+        self.snr_gate, self.max_eta_ratio, self.probe_scale = snr_gate, float(max_eta_ratio), float(probe_scale)
         self.eta, self.loss_clip_threshold = float(initial_eta), float(initial_loss_clip)
         # The paper's conservative autoregressive choice: sum the three privatized
         # losses from the previous tuning round for the next round's clipping threshold.
@@ -336,7 +361,7 @@ class HyFreeDPTrainer:
                 p.grad = None
 
         direction = self._optimizer_direction()
-        probe_eta = self.eta
+        probe_eta = self.eta * self.probe_scale  # probe radius s; fit is in step s, eta*=b/a
         diagnostics = {"step": self.steps + 1, "eta": self.eta, "lr_updated": False}
         tune = ((self.steps + 1) % self.update_interval == 0
                 and self.calibration.loss_sigma is not None)
@@ -356,9 +381,17 @@ class HyFreeDPTrainer:
             b, a = fit_symmetric_quadratic(
                 float(private_plus.item()), float(private_zero.item()),
                 float(private_minus.item()), probe_eta)
-            self.eta, updated = paper_learning_rate(b, a, self.eta)
+            # noise SDs of b and a from public quantities (R_l is the threshold USED above)
+            s_loss = self.calibration.loss_sigma * self.loss_clip_threshold / self.batch_size
+            sd_b = s_loss / (math.sqrt(2.0) * probe_eta)
+            sd_a = math.sqrt(6.0) * s_loss / probe_eta ** 2
+            used_eta = self.eta
+            self.eta, updated = gated_learning_rate(
+                b, a, self.eta, sd_b, sd_a, self.snr_gate, self.max_eta_ratio)
             self.tuning_rounds += 1
             diagnostics.update({"lr_updated": updated, "quadratic_b": b, "quadratic_a": a,
+                                "probe_eta": probe_eta, "eta_before": used_eta,
+                                "loss_noise_sd": s_loss, "z_b": b / sd_b, "z_a": a / sd_a,
                                 "private_loss_center": float(private_zero.item())})
             threshold = float(private_plus.item() + private_zero.item() + private_minus.item())
             # A positive floor is a post-processing safeguard for a negative noisy sum.
