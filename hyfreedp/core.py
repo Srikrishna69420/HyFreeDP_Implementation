@@ -103,7 +103,8 @@ def privatize_per_sample_losses(losses, clip_threshold, noise_multiplier, genera
     """
     if not torch.is_tensor(losses) or losses.ndim != 1 or losses.numel() == 0:
         raise ValueError("losses must be a non-empty tensor with shape [b].")
-    if clip_threshold <= 0 or noise_multiplier < 0:
+    if (not math.isfinite(float(clip_threshold)) or clip_threshold <= 0
+            or not math.isfinite(float(noise_multiplier)) or noise_multiplier < 0):
         raise ValueError("Invalid loss clipping threshold or noise multiplier.")
     losses = losses.detach().to(dtype=torch.float64)
     if not torch.all(torch.isfinite(losses)) or torch.any(losses < 0):
