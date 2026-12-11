@@ -44,7 +44,7 @@ Use a per-example loss function, such as:
 loss_fn = torch.nn.CrossEntropyLoss(reduction="none")
 ```
 
-Create an optimizer and a `HyFreeDPTrainer`:
+Create an optimizer and a `HyFreeDPTrainer`. The optimizer's initial learning rate is a direction scale; HyFreeDP applies its own global `eta`.
 
 ```python
 optimizer = torch.optim.AdamW(
@@ -67,6 +67,22 @@ trainer = HyFreeDPTrainer(
 )
 ```
 
+Use `PoissonBatchSampler` and `poisson_collate` for the training loader; a shuffled fixed-size loader does not match the accountant's Poisson-sampling assumption:
+
+```python
+loader = DataLoader(
+    train_dataset,
+    batch_sampler=PoissonBatchSampler(N, expected_batch_size / N, training_steps),
+    collate_fn=poisson_collate,
+)
+for batch in loader:
+    if batch is None:
+        trainer.skip_empty_batch()
+    else:
+        inputs, targets = batch
+        trainer.step(inputs, targets)
+```
+
 The runnable ImageNet-pretrained ViT-Small/CIFAR-10 experiment is in [notebooks/verify_hyfreedp_vit_small_cifar10_eps1.ipynb](notebooks/verify_hyfreedp_vit_small_cifar10_eps1.ipynb). It uses Poisson sampling, the expected batch size in both mechanisms, and reports the composed privacy loss for gradient and loss releases.
 
 ## Implementation status
@@ -75,4 +91,4 @@ This is a research implementation, not a certified DP library. The current train
 
 ## Dependency
 
-FastDP source: [the separate private FastDP repository](https://github.com/Srikrishna69420/fast_differential_privacy). HyFreeDP imports FastDP at runtime; it does not copy or modify that repository.
+FastDP source: [the separate FastDP fork](https://github.com/Srikrishna69420/fast_differential_privacy). HyFreeDP imports FastDP at runtime; it does not copy or modify that repository.
