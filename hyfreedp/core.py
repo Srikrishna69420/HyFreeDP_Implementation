@@ -51,7 +51,12 @@ def calibrate_noise(target_epsilon, target_delta, sample_rate, gradient_steps,
 
     if alphas is None:
         alphas = DEFAULT_ALPHAS
-    if target_epsilon <= 0 or update_interval <= 0 or gamma <= 1 or tolerance <= 0:
+    if (not math.isfinite(target_epsilon) or target_epsilon <= 0
+            or not math.isfinite(target_delta) or not 0 < target_delta < 1
+            or not math.isfinite(sample_rate) or not 0 < sample_rate <= 1
+            or gradient_steps <= 0 or update_interval <= 0
+            or not math.isfinite(gamma) or gamma <= 1
+            or not math.isfinite(tolerance) or tolerance <= 0):
         raise ValueError("Invalid privacy calibration arguments.")
     loss_queries = 3 * (gradient_steps // update_interval)
     manager = RDPManager(alphas=alphas)
