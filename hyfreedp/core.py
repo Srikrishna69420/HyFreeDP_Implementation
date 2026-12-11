@@ -1,4 +1,4 @@
-"""Paper-faithful HyFreeDP implementation for PyTorch."""
+"""Research implementation of HyFreeDP Algorithm 1 for PyTorch."""
 
 from __future__ import annotations
 
@@ -51,7 +51,12 @@ def calibrate_noise(target_epsilon, target_delta, sample_rate, gradient_steps,
 
     if alphas is None:
         alphas = DEFAULT_ALPHAS
-    if target_epsilon <= 0 or update_interval <= 0 or gamma <= 1 or tolerance <= 0:
+    if (not math.isfinite(target_epsilon) or target_epsilon <= 0
+            or not math.isfinite(target_delta) or not 0 < target_delta < 1
+            or not math.isfinite(sample_rate) or not 0 < sample_rate <= 1
+            or gradient_steps <= 0 or update_interval <= 0
+            or not math.isfinite(gamma) or gamma <= 1
+            or not math.isfinite(tolerance) or tolerance <= 0):
         raise ValueError("Invalid privacy calibration arguments.")
     loss_queries = 3 * (gradient_steps // update_interval)
     manager = RDPManager(alphas=alphas)
@@ -89,19 +94,28 @@ def calibrate_noise(target_epsilon, target_delta, sample_rate, gradient_steps,
                             gradient_steps, loss_queries)
 
 
-def privatize_per_sample_losses(losses, clip_threshold, noise_multiplier, generator=None):
-    """Implement Eq. (7): mean(min(L_i,R_l)) + N(0,(sigma_l R_l/B)^2)."""
+def privatize_per_sample_losses(losses, clip_threshold, noise_multiplier, generator=None,
+                                *, normalizer):
+    """Privatize the clipped loss sum using the EXPECTED Poisson batch size.
+
+    Implements Eq. (7): [sum_i min(L_i, R_l) + sigma_l R_l Z] / B,
+    where B is the expected batch size, not the realized Poisson batch size.
+    """
     if not torch.is_tensor(losses) or losses.ndim != 1 or losses.numel() == 0:
-        raise ValueError("losses must be a non-empty tensor with shape [B].")
-    if clip_threshold <= 0 or noise_multiplier < 0:
+        raise ValueError("losses must be a non-empty tensor with shape [b].")
+    if (not math.isfinite(float(clip_threshold)) or clip_threshold <= 0
+            or not math.isfinite(float(noise_multiplier)) or noise_multiplier < 0):
         raise ValueError("Invalid loss clipping threshold or noise multiplier.")
     losses = losses.detach().to(dtype=torch.float64)
     if not torch.all(torch.isfinite(losses)) or torch.any(losses < 0):
         raise ValueError("Per-sample losses must be finite and non-negative.")
-    clipped_mean = torch.clamp(losses, max=float(clip_threshold)).mean()
+    denominator = int(normalizer)
+    if denominator <= 0:
+        raise ValueError("normalizer must be a positive expected batch size.")
+    clipped_sum = torch.clamp(losses, max=float(clip_threshold)).sum()
     noise = torch.randn((), device=losses.device, dtype=losses.dtype,
-                        generator=generator) * (noise_multiplier * clip_threshold / losses.numel())
-    return clipped_mean + noise
+                        generator=generator) * (noise_multiplier * clip_threshold)
+    return (clipped_sum + noise) / denominator
 
 
 def fit_symmetric_quadratic(loss_at_w_plus_eta_g, loss_at_w,
@@ -114,14 +128,24 @@ def fit_symmetric_quadratic(loss_at_w_plus_eta_g, loss_at_w,
     return float(b), float(a)
 
 
-def safe_learning_rate(b, a, current_eta, curvature_floor=1e-12):
-    """Use eta=b/a when it is a positive minimizer; otherwise retain prior eta."""
-    if not math.isfinite(a) or not math.isfinite(b) or a <= curvature_floor or b <= 0:
+def paper_learning_rate(b, a, current_eta):
+    """Apply the paper's eta=b/a rule when the fitted quadratic has a valid minimum.
+
+    Retaining current_eta for non-positive/non-finite curvature or direction is a
+    numerical safety fallback; it is not an additional formula claimed by the paper.
+    No arbitrary positive-curvature floor is imposed.
+    """
+    if not math.isfinite(a) or not math.isfinite(b) or a <= 0.0 or b <= 0.0:
         return float(current_eta), False
     candidate = b / a
-    if not math.isfinite(candidate) or candidate <= 0:
+    if not math.isfinite(candidate) or candidate <= 0.0:
         return float(current_eta), False
     return float(candidate), True
+
+
+def safe_learning_rate(b, a, current_eta):
+    """Backward-compatible alias for paper_learning_rate."""
+    return paper_learning_rate(b, a, current_eta)
 
 
 class PoissonBatchSampler(Sampler):
@@ -160,15 +184,13 @@ class HyFreeDPTrainer:
                  total_steps: int, target_epsilon: float, target_delta: float,
                  update_interval: int = 5, gamma: float = 1.01,
                  initial_eta: float = 1e-4, initial_loss_clip: float = 1.0,
-                 loss_clip_threshold_mode: str = "sum_previous", alphas=None):
+                 alphas=None):
         from fastDP import PrivacyEngine
 
         if not 0 < batch_size <= sample_size or total_steps <= 0:
             raise ValueError("Require 0 < batch_size <= sample_size and total_steps > 0.")
         if update_interval <= 0 or initial_eta <= 0 or initial_loss_clip <= 0:
             raise ValueError("Invalid update interval or initialization.")
-        if loss_clip_threshold_mode not in ("sum_previous", "center_previous"):
-            raise ValueError("Unknown loss_clip_threshold_mode.")
         if not isinstance(optimizer, (torch.optim.AdamW, torch.optim.SGD)):
             raise TypeError("Only torch.optim.AdamW and torch.optim.SGD are currently supported.")
         for group in optimizer.param_groups:
@@ -185,7 +207,8 @@ class HyFreeDPTrainer:
         self.sample_rate = float(batch_size) / float(sample_size)
         self.target_delta, self.alphas = float(target_delta), alphas
         self.eta, self.loss_clip_threshold = float(initial_eta), float(initial_loss_clip)
-        self.loss_clip_threshold_mode = loss_clip_threshold_mode
+        # The paper's conservative autoregressive choice: sum the three privatized
+        # losses from the previous tuning round for the next round's clipping threshold.
         self.steps = self.tuning_rounds = 0
 
         base_lr = float(optimizer.param_groups[0]["lr"])
@@ -196,6 +219,7 @@ class HyFreeDPTrainer:
         )
         self.privacy_engine = PrivacyEngine(
             model, batch_size=batch_size, sample_size=sample_size, num_steps=total_steps,
+            target_epsilon=target_epsilon, target_delta=target_delta,
             noise_multiplier=self.calibration.gradient_sigma, max_grad_norm=1.0,
             clipping_fn="automatic", clipping_mode="MixOpt", clipping_style="all-layer",
             loss_reduction="mean", numerical_stability_constant=1e-12, num_GPUs=1
@@ -276,11 +300,6 @@ class HyFreeDPTrainer:
         bsz = int(inputs.shape[0])
         if bsz == 0:
             return self.skip_empty_batch()
-        self.privacy_engine.batch_size = bsz
-        for p in self.model.parameters():
-            if hasattr(p, "batch_size"):
-                p.batch_size = bsz
-
         self.optimizer.zero_grad(set_to_none=True)
         losses = self._validate_losses(self.loss_fn(self.model(inputs), targets), bsz)
         losses.mean().backward()
@@ -302,22 +321,23 @@ class HyFreeDPTrainer:
             losses_plus = self._evaluate_losses(inputs, targets, direction, +probe_eta)
             losses_minus = self._evaluate_losses(inputs, targets, direction, -probe_eta)
             private_plus = privatize_per_sample_losses(
-                losses_plus, self.loss_clip_threshold, self.calibration.loss_sigma)
+                losses_plus, self.loss_clip_threshold, self.calibration.loss_sigma,
+                normalizer=self.batch_size)
             private_zero = privatize_per_sample_losses(
-                losses.detach(), self.loss_clip_threshold, self.calibration.loss_sigma)
+                losses.detach(), self.loss_clip_threshold, self.calibration.loss_sigma,
+                normalizer=self.batch_size)
             private_minus = privatize_per_sample_losses(
-                losses_minus, self.loss_clip_threshold, self.calibration.loss_sigma)
+                losses_minus, self.loss_clip_threshold, self.calibration.loss_sigma,
+                normalizer=self.batch_size)
             b, a = fit_symmetric_quadratic(
                 float(private_plus.item()), float(private_zero.item()),
                 float(private_minus.item()), probe_eta)
-            self.eta, updated = safe_learning_rate(b, a, self.eta)
+            self.eta, updated = paper_learning_rate(b, a, self.eta)
             self.tuning_rounds += 1
             diagnostics.update({"lr_updated": updated, "quadratic_b": b, "quadratic_a": a,
                                 "private_loss_center": float(private_zero.item())})
-            if self.loss_clip_threshold_mode == "sum_previous":
-                threshold = float(private_plus.item() + private_zero.item() + private_minus.item())
-            else:
-                threshold = float(private_zero.item())
+            threshold = float(private_plus.item() + private_zero.item() + private_minus.item())
+            # A positive floor is a post-processing safeguard for a negative noisy sum.
             self.loss_clip_threshold = max(threshold, 1e-12)
 
         with torch.no_grad():

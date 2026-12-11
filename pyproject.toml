@@ -5,13 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hyfreedp"
 version = "0.1.0"
-description = "A PyTorch implementation of hyperparameter-free optimization with differential privacy"
+description = "Research implementation of hyperparameter-free optimization with differential privacy"
 readme = "README.md"
 requires-python = ">=3.8"
-license = { file = "LICENSE" }
 dependencies = [
     "torch>=1.11",
-    "numpy>=1.21,<2",
+    "numpy>=1.21,<3",
     "scipy",
     "transformers>=4.20.1,<5",
     "opacus>=1.0",

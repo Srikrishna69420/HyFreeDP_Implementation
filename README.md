@@ -12,6 +12,7 @@ This repository contains the HyFreeDP implementation.
 ```text
 hyfreedp/       HyFreeDP implementation
 tests/          Unit tests
+notebooks/      End-to-end verification experiments
 README.md       Project overview and setup
 pyproject.toml  Package metadata and dependencies
 requirements.txt
@@ -19,14 +20,7 @@ requirements.txt
 
 ## Installation
 
-FastDP is currently hosted in fast_differential_privacy, so you must have access to it and configure Git authentication first. With GitHub CLI:
-
-```bash
-gh auth login
-gh auth setup-git
-```
-
-Then install HyFreeDP and its pinned FastDP dependency:
+FastDP is hosted in the public `fast_differential_privacy` repository and is pinned to a specific commit in `pyproject.toml`. Installing from the public repository does not require GitHub authentication. Then install HyFreeDP and its pinned FastDP dependency:
 
 ```bash
 git clone https://github.com/Srikrishna69420/HyFreeDP_Implementation.git
@@ -41,7 +35,7 @@ pip install -e ".[dev]"
 pytest
 ```
 
-The FastDP dependency is pinned to a specific commit in `pyproject.toml`. This keeps the external implementation reproducible without copying it into this repository.
+The FastDP dependency is pinned to commit `ef53d8db2fe26d7345bdbe475cd810c32aa69968` in `pyproject.toml`. This keeps the external implementation reproducible without copying it into this repository.
 
 ## Quick start
 
@@ -51,7 +45,7 @@ Use a per-example loss function, such as:
 loss_fn = torch.nn.CrossEntropyLoss(reduction="none")
 ```
 
-Create an optimizer and a `HyFreeDPTrainer`:
+Create an optimizer and a `HyFreeDPTrainer`. The optimizer's initial learning rate is a direction scale; HyFreeDP applies its own global `eta`.
 
 ```python
 optimizer = torch.optim.AdamW(
@@ -74,12 +68,28 @@ trainer = HyFreeDPTrainer(
 )
 ```
 
-For the complete sampler/DataLoader pattern and implementation caveats, see [the package documentation](hyfreedp/README.md).
+Use `PoissonBatchSampler` and `poisson_collate` for the training loader; a shuffled fixed-size loader does not match the accountant's Poisson-sampling assumption:
+
+```python
+loader = DataLoader(
+    train_dataset,
+    batch_sampler=PoissonBatchSampler(N, expected_batch_size / N, training_steps),
+    collate_fn=poisson_collate,
+)
+for batch in loader:
+    if batch is None:
+        trainer.skip_empty_batch()
+    else:
+        inputs, targets = batch
+        trainer.step(inputs, targets)
+```
+
+The runnable ImageNet-pretrained ViT-Small/CIFAR-10 experiment is in [notebooks/verify_hyfreedp_vit_small_cifar10_eps1.ipynb](notebooks/verify_hyfreedp_vit_small_cifar10_eps1.ipynb). It uses Poisson sampling, the expected batch size in both mechanisms, and reports the composed privacy loss for gradient and loss releases.
 
 ## Implementation status
 
-This is an initial research implementation, not a certified or independently validated DP library. In particular, the current trainer is single-process, supports AdamW and SGD, and relies on the documented assumptions and limitations in [hyfreedp/README.md](hyfreedp/README.md). Verify the privacy accounting and run an end-to-end experiment in your target environment before relying on a formal privacy guarantee.
+This is a research implementation, not a certified DP library. The current trainer is single-process and supports PyTorch AdamW and SGD. It relies on FastDP's supported per-sample gradient layers, Poisson sampling, add/remove adjacency, and the exact dependency commit pinned in `pyproject.toml`. The trainer refuses to proceed when a trainable parameter is not covered by FastDP. Run the included unit tests and the notebook's preflight checks in the target environment; a successful import or training run alone is not a proof of a formal privacy guarantee.
 
 ## Dependency
 
-FastDP source: [the separate private FastDP repository](https://github.com/Srikrishna69420/fast_differential_privacy). HyFreeDP imports FastDP at runtime; it does not copy or modify that repository.
+FastDP source: [the separate FastDP fork](https://github.com/Srikrishna69420/fast_differential_privacy). HyFreeDP imports FastDP at runtime; it does not copy or modify that repository.
