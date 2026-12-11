@@ -12,6 +12,7 @@ This repository contains the HyFreeDP implementation.
 ```text
 hyfreedp/       HyFreeDP implementation
 tests/          Unit tests
+notebooks/      End-to-end verification experiments
 README.md       Project overview and setup
 pyproject.toml  Package metadata and dependencies
 requirements.txt
