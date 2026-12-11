@@ -84,3 +84,39 @@ def test_trainer_divides_by_expected_batch_size():
     for realized in (5, 11):
         trainer.step(torch.randn(realized, 4), torch.randint(0, 3, (realized,)))
         assert trainer.privacy_engine.batch_size == 8
+
+
+def test_joint_accounting_exceeds_independent_composition():
+    """Loss queries share the round's Poisson sample, so epsilon must be at least
+    that of the (invalid-for-shared-sample) independent-composition shortcut."""
+    pytest.importorskip("fastDP")
+    import numpy as np
+    from fastDP.accounting import rdp_accounting
+    from fastDP.accounting.accounting_manager import DEFAULT_ALPHAS
+    from hyfreedp import composed_epsilon
+    q, d, T, sg, sl = 0.00064, 1e-6, 5000, 0.97, 1.5
+    orders = np.asarray(DEFAULT_ALPHAS, dtype=float)
+    rdp = (rdp_accounting.compute_rdp(q, sg, T, orders)
+           + rdp_accounting.compute_rdp(q, sl, 3 * (T // 5), orders))
+    independent = rdp_accounting.get_privacy_spent(orders, rdp, d)[0]
+    joint = composed_epsilon(sg, sl, q, d, T, T // 5)[0]
+    assert joint > independent
+
+
+def test_calibration_meets_budget_under_joint_accounting():
+    pytest.importorskip("fastDP")
+    from hyfreedp import calibrate_noise, composed_epsilon
+    c = calibrate_noise(1.0, 1e-6, 0.00256, 5865, update_interval=5, gamma=1.05)
+    eps = composed_epsilon(c.gradient_sigma, c.loss_sigma, 0.00256, 1e-6, 5865, 5865 // 5)[0]
+    assert eps <= 1.0 + 1e-5
+
+
+def test_gate_rejects_noise_and_clamps():
+    from hyfreedp import gated_learning_rate
+    # b, a within noise -> keep eta
+    assert gated_learning_rate(1.0, 5.0, 1e-4, sd_b=10, sd_a=100) == (1e-4, False)
+    # clear signal but b/a far larger than 2x -> clamped
+    eta, ok = gated_learning_rate(100.0, 1.0, 1e-4, sd_b=1, sd_a=0.1)
+    assert ok and eta == pytest.approx(2e-4)
+    # gate disabled -> paper rule
+    assert gated_learning_rate(2.0, 4.0, 1e-4, 1, 1, snr_gate=None) == (0.5, True)
