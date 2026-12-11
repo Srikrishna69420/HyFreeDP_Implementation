@@ -41,7 +41,7 @@ pip install -e ".[dev]"
 pytest
 ```
 
-The FastDP dependency is pinned to a specific commit in `pyproject.toml`. This keeps the external implementation reproducible without copying it into this repository.
+The FastDP dependency is pinned to commit `ef53d8db2fe26d7345bdbe475cd810c32aa69968` in `pyproject.toml`. This keeps the external implementation reproducible without copying it into this repository.
 
 ## Quick start
 
@@ -74,11 +74,11 @@ trainer = HyFreeDPTrainer(
 )
 ```
 
-For the complete sampler/DataLoader pattern and implementation caveats, see [the package documentation](hyfreedp/README.md).
+The runnable ImageNet-pretrained ViT-Small/CIFAR-10 experiment is in [notebooks/verify_hyfreedp_vit_small_cifar10_eps1.ipynb](notebooks/verify_hyfreedp_vit_small_cifar10_eps1.ipynb). It uses Poisson sampling, the expected batch size in both mechanisms, and reports the composed privacy loss for gradient and loss releases.
 
 ## Implementation status
 
-This is an initial research implementation, not a certified or independently validated DP library. In particular, the current trainer is single-process, supports AdamW and SGD, and relies on the documented assumptions and limitations in [hyfreedp/README.md](hyfreedp/README.md). Verify the privacy accounting and run an end-to-end experiment in your target environment before relying on a formal privacy guarantee.
+This is a research implementation, not a certified DP library. The current trainer is single-process and supports PyTorch AdamW and SGD. It relies on FastDP's supported per-sample gradient layers, Poisson sampling, add/remove adjacency, and the exact dependency commit pinned in `pyproject.toml`. The trainer refuses to proceed when a trainable parameter is not covered by FastDP. Run the included unit tests and the notebook's preflight checks in the target environment; a successful import or training run alone is not a proof of a formal privacy guarantee.
 
 ## Dependency
 
