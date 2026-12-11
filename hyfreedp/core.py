@@ -23,8 +23,20 @@ class NoiseCalibration:
 
 
 def composed_epsilon(gradient_sigma, loss_sigma, sample_rate, target_delta,
-                     gradient_steps, loss_queries, alphas=None):
-    """Compose T gradient and loss_queries scalar sampled-Gaussian mechanisms."""
+                     gradient_steps, loss_rounds, alphas=None, queries_per_round=3):
+    """End-to-end RDP epsilon with the loss queries sharing the round's Poisson sample.
+
+    In a tuning round the gradient release and the `queries_per_round` scalar loss
+    releases are computed on the SAME Poisson-sampled batch, so they form ONE
+    sampled mechanism: the record shifts every output simultaneously. Without
+    subsampling that joint Gaussian mechanism is equivalent to a single Gaussian with
+        1 / sigma_eff^2 = 1 / sigma_g^2 + queries_per_round / sigma_l^2
+    and subsampling is applied once to it. Composing separately-subsampled loss
+    mechanisms (as if they used independent samples) UNDERESTIMATES epsilon.
+
+    Rounds: (gradient_steps - loss_rounds) plain gradient rounds with sigma_g and
+    `loss_rounds` tuning rounds with sigma_eff.
+    """
     from fastDP.accounting import rdp_accounting
     from fastDP.accounting.accounting_manager import DEFAULT_ALPHAS
 
@@ -32,14 +44,21 @@ def composed_epsilon(gradient_sigma, loss_sigma, sample_rate, target_delta,
         alphas = DEFAULT_ALPHAS
     if not 0 < sample_rate <= 1 or not 0 < target_delta < 1:
         raise ValueError("Invalid sample_rate or target_delta.")
-    if gradient_steps <= 0 or loss_queries < 0 or gradient_sigma <= 0:
+    if gradient_steps <= 0 or loss_rounds < 0 or gradient_sigma <= 0:
         raise ValueError("Invalid mechanism counts or gradient noise.")
+    if loss_rounds > gradient_steps:
+        raise ValueError("loss_rounds cannot exceed gradient_steps.")
     orders = np.asarray(alphas, dtype=float)
-    rdp = rdp_accounting.compute_rdp(sample_rate, gradient_sigma, gradient_steps, orders)
-    if loss_queries:
+    plain = gradient_steps - loss_rounds
+    rdp = np.zeros_like(orders)
+    if plain:
+        rdp = rdp + rdp_accounting.compute_rdp(sample_rate, gradient_sigma, plain, orders)
+    if loss_rounds:
         if loss_sigma is None or loss_sigma <= 0:
-            raise ValueError("Positive loss_sigma is required when loss queries exist.")
-        rdp += rdp_accounting.compute_rdp(sample_rate, loss_sigma, loss_queries, orders)
+            raise ValueError("Positive loss_sigma is required when loss rounds exist.")
+        sigma_eff = 1.0 / math.sqrt(1.0 / gradient_sigma ** 2
+                                    + queries_per_round / loss_sigma ** 2)
+        rdp = rdp + rdp_accounting.compute_rdp(sample_rate, sigma_eff, loss_rounds, orders)
     epsilon, order = rdp_accounting.get_privacy_spent(orders, rdp, target_delta)
     return float(epsilon), float(order)
 
@@ -58,7 +77,8 @@ def calibrate_noise(target_epsilon, target_delta, sample_rate, gradient_steps,
             or not math.isfinite(gamma) or gamma <= 1
             or not math.isfinite(tolerance) or tolerance <= 0):
         raise ValueError("Invalid privacy calibration arguments.")
-    loss_queries = 3 * (gradient_steps // update_interval)
+    loss_rounds = gradient_steps // update_interval
+    loss_queries = 3 * loss_rounds
     manager = RDPManager(alphas=alphas)
     sigma = manager.compute_sigma(
         target_epsilon=target_epsilon, target_delta=target_delta,
@@ -67,6 +87,8 @@ def calibrate_noise(target_epsilon, target_delta, sample_rate, gradient_steps,
     sigma_g = gamma * sigma
     eps_g, _ = composed_epsilon(sigma_g, None, sample_rate, target_delta,
                                 gradient_steps, 0, alphas)
+    # With shared-sample (joint) accounting the loss releases can only ADD privacy cost,
+    # so gamma must leave headroom: the loss budget is target_epsilon - eps_g.
     if eps_g >= target_epsilon:
         raise RuntimeError("Gradient mechanism alone exhausts the privacy budget.")
     if loss_queries == 0:
@@ -75,15 +97,17 @@ def calibrate_noise(target_epsilon, target_delta, sample_rate, gradient_steps,
 
     def eps_at(sigma_l):
         return composed_epsilon(sigma_g, sigma_l, sample_rate, target_delta,
-                                gradient_steps, loss_queries, alphas)[0]
+                                gradient_steps, loss_rounds, alphas)[0]
 
     lo, hi = 1e-6, 1.0
     if eps_at(lo) <= target_epsilon:
         raise RuntimeError("Could not bracket loss noise multiplier from below.")
     while eps_at(hi) > target_epsilon:
         hi *= 2
-        if hi > 1e12:
-            raise RuntimeError("Could not bracket loss noise multiplier from above.")
+        if hi > 1e6:
+            raise RuntimeError(
+                "No finite loss noise fits the budget under joint accounting; "
+                f"increase gamma (gradient-only epsilon is {eps_g:.4f} of {target_epsilon}).")
     while hi - lo > tolerance * max(1.0, hi):
         mid = (lo + hi) / 2
         if eps_at(mid) > target_epsilon:
@@ -355,7 +379,7 @@ class HyFreeDPTrainer:
                     "gradient_steps": 0, "loss_queries": 0}
         eps, order = composed_epsilon(
             self.calibration.gradient_sigma, self.calibration.loss_sigma,
-            self.sample_rate, self.target_delta, self.steps, 3 * self.tuning_rounds,
+            self.sample_rate, self.target_delta, self.steps, self.tuning_rounds,
             self.alphas
         )
         return {"epsilon": eps, "delta": self.target_delta, "optimal_order": order,
