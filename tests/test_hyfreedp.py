@@ -18,13 +18,13 @@ def test_three_point_fit_recovers_quadratic():
 
 def test_loss_clipping_without_noise():
     losses = torch.tensor([0.2, 0.8, 1.5, 2.0], dtype=torch.float64)
-    result = privatize_per_sample_losses(losses, 1.0, 0.0)
+    result = privatize_per_sample_losses(losses, 1.0, 0.0, normalizer=4)
     assert result.item() == pytest.approx(0.75)
 
 
 def test_loss_clipping_rejects_negative_losses():
     with pytest.raises(ValueError, match="non-negative"):
-        privatize_per_sample_losses(torch.tensor([1.0, -0.1]), 1.0, 1.0)
+        privatize_per_sample_losses(torch.tensor([1.0, -0.1]), 1.0, 1.0, normalizer=2)
 
 
 def test_paper_learning_rate_is_b_over_a():
