@@ -1,4 +1,4 @@
-"""Paper-faithful HyFreeDP components."""
+"""HyFreeDP research implementation components."""
 from .core import (
     HyFreeDPTrainer, NoiseCalibration, PoissonBatchSampler,
     calibrate_noise, composed_epsilon, fit_symmetric_quadratic,
