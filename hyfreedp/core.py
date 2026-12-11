@@ -108,7 +108,7 @@ def privatize_per_sample_losses(losses, clip_threshold, noise_multiplier, genera
         raise ValueError("normalizer must be a positive expected batch size.")
     clipped_sum = torch.clamp(losses, max=float(clip_threshold)).sum()
     noise = torch.randn((), device=losses.device, dtype=losses.dtype,
-                        generator=generator) * (noise_multiplier * clip_threshold / denominator)
+                        generator=generator) * (noise_multiplier * clip_threshold)
     return (clipped_sum + noise) / denominator
 
 
