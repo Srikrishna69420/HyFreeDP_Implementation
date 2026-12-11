@@ -6,8 +6,8 @@ This package implements the ICLR 2025 paper “Towards Hyperparameter-Free Optim
 
 - Per-sample gradient normalization using fastDP's automatic clipping path, with a 1e-12 stabilizer to approximate the paper's R_g -> 0+ limit.
 - Three-point quadratic fitting from privatized losses at w - eta G_DP, w, and w + eta G_DP.
-- Scalar per-example loss clipping and Gaussian noise according to Eq. (7).
-- End-to-end RDP composition of T gradient mechanisms and 3 floor(T/K) loss mechanisms, with bisection calibration of sigma_l following Appendix C.
+- Scalar per-example loss clipping and Gaussian noise according to Eq. (7). The implementation computes `(sum_i min(L_i, R_l) + sigma_l * R_l * Z) / B`; callers must pass the expected Poisson batch size B explicitly. The realized batch size is never used as the denominator.
+- End-to-end RDP composition of T gradient mechanisms and 3 floor(T/K) loss mechanisms, with bisection calibration of sigma_l following the paper's RDP composition structure.
 - AdamW and SGD post-processing. Optimizer state advances once per training round; the resulting direction is then scaled by HyFreeDP's eta.
 
 ## Scope and explicit caveats
@@ -25,6 +25,6 @@ This package implements the ICLR 2025 paper “Towards Hyperparameter-Free Optim
 
 Create an AdamW optimizer with the paper's defaults (betas=(0.9, 0.999), weight_decay=0.01), and use CrossEntropyLoss(reduction="none"). Instantiate HyFreeDPTrainer with the expected batch size, dataset size, total number of Poisson sampling rounds, epsilon, delta, and K=5.
 
-Use a DataLoader with batch_sampler=PoissonBatchSampler(N, B/N, T) and collate_fn=poisson_collate. For an empty Poisson draw, call trainer.skip_empty_batch(); otherwise pass inputs and targets to trainer.step(inputs, targets).
+Use a DataLoader with batch_sampler=PoissonBatchSampler(N, B/N, T) and collate_fn=poisson_collate. For an empty Poisson draw, call trainer.skip_empty_batch(); otherwise pass inputs and targets to trainer.step(inputs, targets). Use `trainer.get_privacy_spent()` for the end-to-end report; FastDP's own engine report only covers gradient releases and does not include HyFreeDP's three scalar loss releases per tuning round.
 
 The optimizer's initial learning rates are used only as relative scales across parameter groups. The global learning rate is trainer.eta, initialized to 1e-4. Do not attach an external learning-rate scheduler.
