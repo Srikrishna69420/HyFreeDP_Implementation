@@ -89,19 +89,27 @@ def calibrate_noise(target_epsilon, target_delta, sample_rate, gradient_steps,
                             gradient_steps, loss_queries)
 
 
-def privatize_per_sample_losses(losses, clip_threshold, noise_multiplier, generator=None):
-    """Implement Eq. (7): mean(min(L_i,R_l)) + N(0,(sigma_l R_l/B)^2)."""
+def privatize_per_sample_losses(losses, clip_threshold, noise_multiplier, generator=None,
+                                normalizer=None):
+    """Privatize the clipped loss sum using the EXPECTED Poisson batch size.
+
+    Implements Eq. (7): [sum_i min(L_i, R_l) + sigma_l R_l Z] / B,
+    where B is the expected batch size, not the realized Poisson batch size.
+    """
     if not torch.is_tensor(losses) or losses.ndim != 1 or losses.numel() == 0:
-        raise ValueError("losses must be a non-empty tensor with shape [B].")
+        raise ValueError("losses must be a non-empty tensor with shape [b].")
     if clip_threshold <= 0 or noise_multiplier < 0:
         raise ValueError("Invalid loss clipping threshold or noise multiplier.")
     losses = losses.detach().to(dtype=torch.float64)
     if not torch.all(torch.isfinite(losses)) or torch.any(losses < 0):
         raise ValueError("Per-sample losses must be finite and non-negative.")
-    clipped_mean = torch.clamp(losses, max=float(clip_threshold)).mean()
+    denominator = int(losses.numel() if normalizer is None else normalizer)
+    if denominator <= 0:
+        raise ValueError("normalizer must be a positive expected batch size.")
+    clipped_sum = torch.clamp(losses, max=float(clip_threshold)).sum()
     noise = torch.randn((), device=losses.device, dtype=losses.dtype,
-                        generator=generator) * (noise_multiplier * clip_threshold / losses.numel())
-    return clipped_mean + noise
+                        generator=generator) * (noise_multiplier * clip_threshold / denominator)
+    return (clipped_sum + noise) / denominator
 
 
 def fit_symmetric_quadratic(loss_at_w_plus_eta_g, loss_at_w,
@@ -114,14 +122,24 @@ def fit_symmetric_quadratic(loss_at_w_plus_eta_g, loss_at_w,
     return float(b), float(a)
 
 
-def safe_learning_rate(b, a, current_eta, curvature_floor=1e-12):
-    """Use eta=b/a when it is a positive minimizer; otherwise retain prior eta."""
-    if not math.isfinite(a) or not math.isfinite(b) or a <= curvature_floor or b <= 0:
+def paper_learning_rate(b, a, current_eta):
+    """Apply the paper's eta=b/a rule when the fitted quadratic has a valid minimum.
+
+    Retaining current_eta for non-positive/non-finite curvature or direction is a
+    numerical safety fallback; it is not an additional formula claimed by the paper.
+    No arbitrary positive-curvature floor is imposed.
+    """
+    if not math.isfinite(a) or not math.isfinite(b) or a <= 0.0 or b <= 0.0:
         return float(current_eta), False
     candidate = b / a
-    if not math.isfinite(candidate) or candidate <= 0:
+    if not math.isfinite(candidate) or candidate <= 0.0:
         return float(current_eta), False
     return float(candidate), True
+
+
+def safe_learning_rate(b, a, current_eta):
+    """Backward-compatible alias for paper_learning_rate."""
+    return paper_learning_rate(b, a, current_eta)
 
 
 class PoissonBatchSampler(Sampler):
@@ -276,11 +294,6 @@ class HyFreeDPTrainer:
         bsz = int(inputs.shape[0])
         if bsz == 0:
             return self.skip_empty_batch()
-        self.privacy_engine.batch_size = bsz
-        for p in self.model.parameters():
-            if hasattr(p, "batch_size"):
-                p.batch_size = bsz
-
         self.optimizer.zero_grad(set_to_none=True)
         losses = self._validate_losses(self.loss_fn(self.model(inputs), targets), bsz)
         losses.mean().backward()
@@ -302,15 +315,18 @@ class HyFreeDPTrainer:
             losses_plus = self._evaluate_losses(inputs, targets, direction, +probe_eta)
             losses_minus = self._evaluate_losses(inputs, targets, direction, -probe_eta)
             private_plus = privatize_per_sample_losses(
-                losses_plus, self.loss_clip_threshold, self.calibration.loss_sigma)
+                losses_plus, self.loss_clip_threshold, self.calibration.loss_sigma,
+                normalizer=self.batch_size)
             private_zero = privatize_per_sample_losses(
-                losses.detach(), self.loss_clip_threshold, self.calibration.loss_sigma)
+                losses.detach(), self.loss_clip_threshold, self.calibration.loss_sigma,
+                normalizer=self.batch_size)
             private_minus = privatize_per_sample_losses(
-                losses_minus, self.loss_clip_threshold, self.calibration.loss_sigma)
+                losses_minus, self.loss_clip_threshold, self.calibration.loss_sigma,
+                normalizer=self.batch_size)
             b, a = fit_symmetric_quadratic(
                 float(private_plus.item()), float(private_zero.item()),
                 float(private_minus.item()), probe_eta)
-            self.eta, updated = safe_learning_rate(b, a, self.eta)
+            self.eta, updated = paper_learning_rate(b, a, self.eta)
             self.tuning_rounds += 1
             diagnostics.update({"lr_updated": updated, "quadratic_b": b, "quadratic_a": a,
                                 "private_loss_center": float(private_zero.item())})
